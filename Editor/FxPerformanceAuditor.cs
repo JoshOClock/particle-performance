@@ -242,7 +242,7 @@ public class FxPerformanceAuditor : EditorWindow
     {
         table = new MultiColumnTreeView
         {
-            viewDataKey = "fx-performance-table", // remembers column order and widths
+            viewDataKey = "fx-performance-table-2", // remembers column order and widths
             fixedItemHeight = 20,
             showAlternatingRowBackgrounds = AlternatingRowBackground.ContentOnly,
             sortingMode = ColumnSortingMode.Custom
@@ -251,17 +251,20 @@ public class FxPerformanceAuditor : EditorWindow
         table.columns.reorderable = true;
         table.columns.resizable = true;
 
+        AddColumn("Status", 28, (cell, row) =>
+        {
+            if (row.emitter != null) return;
+            float worst = row.result.Worst;
+            cell.text = worst > 2f ? "\u2716" : worst > 1f ? "\u26A0" : "\u2714"; // cross, warning, check
+            var over = Metrics.Where(m => m.value(row.result) > m.budget).Select(m => m.name).ToArray();
+            cell.tooltip = over.Length == 0 ? "OK" : (worst > 2f ? "FIX: " : "CHECK: ") + string.Join(", ", over);
+            cell.style.unityTextAlign = TextAnchor.MiddleCenter;
+            Tint(cell, worst, Green);
+        }, "");
         AddColumn("Effect", 220, (cell, row) =>
         {
             cell.text = row.emitter == null ? row.result.Name : row.emitter.name;
             cell.tooltip = (row.emitter == null ? row.result.path : row.emitter.path) + "\nDouble-click to open.";
-        });
-        AddColumn("Status", 60, (cell, row) =>
-        {
-            if (row.emitter != null) return;
-            float worst = row.result.Worst;
-            cell.text = worst > 2f ? "FIX" : worst > 1f ? "CHECK" : "OK";
-            Tint(cell, worst, Green);
         });
         foreach (var m in Metrics)
             AddColumn(m.name, 65, (cell, row) =>
@@ -285,14 +288,14 @@ public class FxPerformanceAuditor : EditorWindow
         rootVisualElement.Add(table);
     }
 
-    void AddColumn(string title, float width, Action<Label, Row> bind)
+    void AddColumn(string name, float width, Action<Label, Row> bind, string title = null)
     {
         table.columns.Add(new Column
         {
-            name = title,
-            title = title,
+            name = name,
+            title = title ?? name,
             width = width,
-            minWidth = 40,
+            minWidth = Mathf.Min(40f, width),
             sortable = true,
             makeCell = () =>
             {

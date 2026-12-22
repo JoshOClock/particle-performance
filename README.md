@@ -25,7 +25,7 @@ Search matches effect, emitter and problem names. Drag column headers to move or
 
 The last scan is saved to `Library/FxPerformanceAudit.json` and reloads when the window opens.
 
-**OK** is within budget, **CHECK** is over, and **FIX** is more than double.
+The icon on the left of each row is ✔ within budget, ⚠ over budget, or ✖ more than double.
 
 | Column | Meaning |
 | --- | --- |
