@@ -12,7 +12,7 @@ In Unity, open **Window > Package Manager > + > Install package from git URL** a
 https://github.com/JoshOClock/particle-perforrmance.git
 ```
 
-Or copy both `.cs` files from `Editor` into any `Editor` folder.
+Or copy the `.cs` files from `Editor` into any `Editor` folder.
 
 ## Use
 
@@ -25,9 +25,15 @@ To check specific effects, right-click prefabs or folders in the Project window 
 
 Set **Copies stacked** above 1 to see the cost of several instances overlapping. **Export CSV** saves the full results.
 
+## Reading the results
+
+Each effect is marked **GOOD**, **CHECK** (over budget) or **FIX** (more than twice the budget), with its main problem in plain words. Hover any problem or number to see why it matters and how to fix it.
+
+Expand an effect to see its emitters and their problems. Click an emitter's name to open the prefab with that emitter selected.
+
 ## Numbers
 
-Orange is over budget and red is more than twice the budget. Expand a prefab to see each emitter.
+Orange is over budget and red is more than twice the budget.
 
 | Column | Meaning |
 | --- | --- |

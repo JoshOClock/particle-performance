@@ -19,18 +19,19 @@ public class FxPerformanceAuditor : EditorWindow
     const int GridSize = 64;
     const float Step = 0.1f;
     const int AlphaTestQueue = 2450;
-    const float ColumnWidth = 68f, NameWidth = 220f;
+    const float ColumnWidth = 68f, NameWidth = 220f, StatusWidth = 50f, ProblemWidth = 210f;
+    static readonly Color FixColor = new Color(1f, 0.45f, 0.4f), CheckColor = new Color(1f, 0.8f, 0.4f), GoodColor = new Color(0.55f, 0.9f, 0.55f);
 
     class EmitterResult
     {
-        public string path;
+        public string path, transformPath;
         public int peakAlive;
         public float peakLayers, averageLayers;
         public float peakFill = float.NaN; // NaN = screen size not set
         public float largest;              // longest side of any particle, in world units
         public int textures;
         public string shader = "";
-        public readonly List<string> flags = new List<string>();
+        public readonly List<FxAuditIssue> issues = new List<FxAuditIssue>();
     }
 
     class PrefabResult
@@ -43,7 +44,7 @@ public class FxPerformanceAuditor : EditorWindow
         public int peakTris, materials;
         public float textureMB;
         public float simMs;   // editor time per simulated second
-        public string notes = "";
+        public readonly List<FxAuditIssue> issues = new List<FxAuditIssue>();
         public bool open;
         public List<EmitterResult> emitters = new List<EmitterResult>();
     }
@@ -69,6 +70,7 @@ public class FxPerformanceAuditor : EditorWindow
     class Metric
     {
         public string name, tip, format;
+        public string problem = "", fix = ""; // shown to artists when over budget
         public Func<PrefabResult, float> value;
         public Func<float> budget; // null = information only
     }
@@ -101,19 +103,19 @@ public class FxPerformanceAuditor : EditorWindow
         metrics = new[]
         {
             new Metric { name = "Worst", tip = "The number furthest over its budget. 100% = on budget.", format = "P0", value = Worst, budget = () => 1f },
-            new Metric { name = "Layers", tip = "Deepest stack of transparent layers.", format = "0.0", value = r => r.peakLayers * copies, budget = () => S.peakLayers },
-            new Metric { name = "Avg layers", tip = "Average layers over the area the effect covers, across its lifetime.", format = "0.0", value = r => r.averageLayers * copies, budget = () => S.averageLayers },
-            new Metric { name = "Fill", tip = "Transparent pixels at the worst moment. 1 = one full screen. Needs the screen size.", format = "0.00", value = r => r.peakFill * copies, budget = () => S.screenFill },
-            new Metric { name = "Fill x tex", tip = "Fill multiplied by the textures on each material.", format = "0.00", value = r => r.peakCost * copies, budget = () => S.fillTimesTextures },
-            new Metric { name = "Particles", tip = "Most particles alive at once.", format = "0", value = r => r.peakParticles * copies, budget = () => S.particles },
-            new Metric { name = "Systems", tip = "Active particle systems.", format = "0", value = r => r.systems * copies, budget = () => S.systems },
-            new Metric { name = "Modules", tip = "Costly modules: world collision, lights, trails, external forces, expensive noise.", format = "0", value = r => r.costlyModules * copies, budget = () => S.costlyModules },
-            new Metric { name = "No cull", tip = "Systems Unity must keep simulating off screen. Expand the prefab for the reason.", format = "0", value = r => r.uncullable * copies, budget = () => S.uncullableSystems },
+            new Metric { name = "Layers", problem = "Too many layers", fix = "Click an emitter's name to open it, then turn emitters off one at a time. Remove or merge the ones you don't miss, and bake soft glows into one texture.", tip = "Deepest stack of transparent layers.", format = "0.0", value = r => r.peakLayers * copies, budget = () => S.peakLayers },
+            new Metric { name = "Avg layers", problem = "Layers stack everywhere", fix = "Spread particles out, or lower Rate over Time, burst Count or Start Lifetime.", tip = "Average layers over the area the effect covers, across its lifetime.", format = "0.0", value = r => r.averageLayers * copies, budget = () => S.averageLayers },
+            new Metric { name = "Fill", problem = "Covers too much screen", fix = "Lower Start Size on the biggest emitters, or use fewer, stronger particles.", tip = "Transparent pixels at the worst moment. 1 = one full screen. Needs the screen size.", format = "0.00", value = r => r.peakFill * copies, budget = () => S.screenFill },
+            new Metric { name = "Fill x tex", problem = "Heavy material on big particles", fix = "Use a simpler material on the emitters that cover the most screen.", tip = "Fill multiplied by the textures on each material.", format = "0.00", value = r => r.peakCost * copies, budget = () => S.fillTimesTextures },
+            new Metric { name = "Particles", problem = "Too many particles", fix = "Lower Rate over Time, burst Count or Start Lifetime.", tip = "Most particles alive at once.", format = "0", value = r => r.peakParticles * copies, budget = () => S.particles },
+            new Metric { name = "Systems", problem = "Too many emitters", fix = "Merge emitters that look alike, and delete ones you don't miss.", tip = "Active particle systems.", format = "0", value = r => r.systems * copies, budget = () => S.systems },
+            new Metric { name = "Modules", problem = "Too many costly modules", fix = "Expand the effect to see which emitters use them, and turn off the ones that don't show.", tip = "Costly modules: world collision, lights, trails, external forces, expensive noise.", format = "0", value = r => r.costlyModules * copies, budget = () => S.costlyModules },
+            new Metric { name = "No cull", problem = "Keeps running off screen", fix = "Expand the effect to see which setting causes it. Local Simulation Space is often enough.", tip = "Systems Unity must keep simulating off screen. Expand the prefab for the reason.", format = "0", value = r => r.uncullable * copies, budget = () => S.uncullableSystems },
             new Metric { name = "Sim ms", tip = "Editor time to simulate one second. Only for comparing effects with each other.", format = "0.00", value = r => r.simMs * copies },
-            new Metric { name = "Draws", tip = "Most draw calls at once, before any batching.", format = "0", value = r => r.peakDraws * copies, budget = () => S.draws },
-            new Metric { name = "Materials", tip = "Different materials in the prefab.", format = "0", value = r => r.materials, budget = () => S.materials },
-            new Metric { name = "Tris", tip = "Most triangles at once.", format = "0", value = r => r.peakTris * copies, budget = () => S.triangles },
-            new Metric { name = "Tex MB", tip = "Textures used by the prefab. Editor estimate.", format = "0.0", value = r => r.textureMB, budget = () => S.textureMB },
+            new Metric { name = "Draws", problem = "Too many draw calls", fix = "Merge emitters, or share one material between them.", tip = "Most draw calls at once, before any batching.", format = "0", value = r => r.peakDraws * copies, budget = () => S.draws },
+            new Metric { name = "Materials", problem = "Too many materials", fix = "Put textures on one sheet so emitters can share a material.", tip = "Different materials in the prefab.", format = "0", value = r => r.materials, budget = () => S.materials },
+            new Metric { name = "Tris", problem = "Too many triangles", fix = "Use simpler meshes, fewer mesh particles, or billboards.", tip = "Most triangles at once.", format = "0", value = r => r.peakTris * copies, budget = () => S.triangles },
+            new Metric { name = "Tex MB", problem = "Textures use too much memory", fix = "Lower Max Size in the texture import settings and reuse textures from other effects.", tip = "Textures used by the prefab. Editor estimate.", format = "0.0", value = r => r.textureMB, budget = () => S.textureMB },
         };
         sortColumn = Mathf.Clamp(sortColumn, 0, metrics.Length - 1);
     }
@@ -149,12 +151,23 @@ public class FxPerformanceAuditor : EditorWindow
 
     float Worst(PrefabResult r)
     {
-        float worst = 0f;
-        for (int i = 1; i < metrics.Length; i++)
+        WorstMetric(r, out float ratio);
+        return ratio;
+    }
+
+    Metric WorstMetric(PrefabResult r, out float ratio)
+    {
+        Metric worst = null;
+        ratio = 0f;
+        for (int i = 1; i < metrics.Length; i++) // 0 is the Worst column itself
         {
             if (metrics[i].budget == null) continue;
             float value = metrics[i].value(r);
-            if (!float.IsNaN(value) && value > 0f) worst = Mathf.Max(worst, Ratio(value, metrics[i].budget()));
+            if (float.IsNaN(value) || value <= 0f) continue;
+            float current = Ratio(value, metrics[i].budget());
+            if (current <= ratio) continue;
+            ratio = current;
+            worst = metrics[i];
         }
         return worst;
     }
@@ -266,7 +279,7 @@ public class FxPerformanceAuditor : EditorWindow
     {
         using (new EditorGUILayout.HorizontalScope())
         {
-            GUILayout.Label("Prefab (click a column to sort)", EditorStyles.miniLabel, GUILayout.Width(NameWidth));
+            GUILayout.Label("Effect (hover anything for help, click a column to sort)", EditorStyles.miniLabel, GUILayout.Width(NameWidth + StatusWidth + ProblemWidth + 8f));
             for (int i = 0; i < metrics.Length; i++)
             {
                 var label = new GUIContent(metrics[i].name, metrics[i].tip);
@@ -282,44 +295,116 @@ public class FxPerformanceAuditor : EditorWindow
 
     void DrawResult(PrefabResult r)
     {
+        var top = WorstMetric(r, out float worst);
         using (new EditorGUILayout.HorizontalScope())
         {
             var rect = GUILayoutUtility.GetRect(NameWidth, EditorGUIUtility.singleLineHeight, GUILayout.Width(NameWidth));
             r.open = EditorGUI.Foldout(rect, r.open, new GUIContent(Path.GetFileNameWithoutExtension(r.path), r.path), true);
+
+            string status = worst > 2f ? "FIX" : worst > 1f ? "CHECK" : "GOOD";
+            string problem = worst > 1f ? top.problem : "";
+            string help = worst > 1f ? MetricHelp(top, r) : "Every number is within budget.";
+            Tinted(BudgetColor(worst, GoodColor), new GUIContent(status, help), StatusWidth);
+            GUILayout.Label(new GUIContent(problem, help), GUILayout.Width(ProblemWidth));
+
             foreach (var m in metrics)
             {
                 float value = m.value(r);
-                var old = GUI.color;
-                if (m.budget != null && value > 0f)
-                {
-                    float ratio = Ratio(value, m.budget());
-                    if (ratio > 2f) GUI.color = new Color(1f, 0.45f, 0.4f);
-                    else if (ratio > 1f) GUI.color = new Color(1f, 0.8f, 0.4f);
-                }
-                GUILayout.Label(Text(value, m.format), GUILayout.Width(ColumnWidth));
-                GUI.color = old;
+                float ratio = m.budget != null && value > 0f ? Ratio(value, m.budget()) : 0f;
+                Tinted(BudgetColor(ratio, GUI.color), new GUIContent(Text(value, m.format), MetricHelp(m, r)), ColumnWidth);
             }
-            if (GUILayout.Button("Select", EditorStyles.miniButton, GUILayout.Width(55)))
+            if (GUILayout.Button(new GUIContent("Open", "Open this effect for editing."), EditorStyles.miniButton, GUILayout.Width(55)))
             {
-                var asset = AssetDatabase.LoadAssetAtPath<GameObject>(r.path);
-                Selection.activeObject = asset;
-                EditorGUIUtility.PingObject(asset);
+                OpenEmitter(r, "");
+                GUIUtility.ExitGUI();
             }
         }
         if (!r.open) return;
 
-        EditorGUI.indentLevel++;
-        if (r.notes.Length > 0) EditorGUILayout.LabelField(r.notes, EditorStyles.wordWrappedMiniLabel);
+        foreach (var issue in r.issues) DrawIssue(issue, 16f);
         foreach (var e in r.emitters)
         {
-            EditorGUILayout.LabelField(e.path, EditorStyles.boldLabel);
-            EditorGUILayout.LabelField(
-                $"layers {e.peakLayers * copies:0.0}   avg {e.averageLayers * copies:0.0}   fill {Text(e.peakFill * copies, "0.00")}   " +
-                $"particles {e.peakAlive * copies}   largest {e.largest:0.##} units   textures {e.textures}   {e.shader}");
-            if (e.flags.Count > 0) EditorGUILayout.LabelField(string.Join(", ", e.flags), EditorStyles.miniLabel);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                GUILayout.Space(16f);
+                if (GUILayout.Button(new GUIContent(e.path, "Open the effect and select this emitter."), EditorStyles.linkLabel))
+                {
+                    OpenEmitter(r, e.transformPath);
+                    GUIUtility.ExitGUI();
+                }
+                GUILayout.FlexibleSpace();
+            }
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                GUILayout.Space(32f);
+                Number("layers", (e.peakLayers * copies).ToString("0.0"), "Most see-through layers this emitter puts on one spot.");
+                Number("avg", (e.averageLayers * copies).ToString("0.0"), "Average layers over the area it covers.");
+                Number("fill", Text(e.peakFill * copies, "0.00"), "See-through pixels it draws. 1 = one full screen.");
+                Number("particles", (e.peakAlive * copies).ToString(), "Most particles alive at once.");
+                Number("largest", e.largest.ToString("0.##"), "Longest side of its biggest particle, in world units.");
+                Number("textures", e.textures.ToString(), "Textures assigned on its material.");
+                GUILayout.Label(new GUIContent(e.shader, "The material's shader."), EditorStyles.miniLabel);
+                GUILayout.FlexibleSpace();
+            }
+            foreach (var issue in EmitterIssues(e)) DrawIssue(issue, 32f);
         }
-        EditorGUI.indentLevel--;
-        EditorGUILayout.Space(4);
+        EditorGUILayout.Space(6);
+    }
+
+    static Color BudgetColor(float ratio, Color fine) => ratio > 2f ? FixColor : ratio > 1f ? CheckColor : fine;
+
+    static void Tinted(Color color, GUIContent content, float width)
+    {
+        var old = GUI.color;
+        GUI.color = color;
+        GUILayout.Label(content, GUILayout.Width(width));
+        GUI.color = old;
+    }
+
+    static void Number(string name, string value, string tip) =>
+        GUILayout.Label(new GUIContent($"{name} {value}", tip), EditorStyles.miniLabel);
+
+    static void DrawIssue(FxAuditIssue issue, float indent)
+    {
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            GUILayout.Space(indent);
+            var old = GUI.color;
+            if (issue.level == FxAuditIssue.Level.Fix) GUI.color = FixColor;
+            else if (issue.level == FxAuditIssue.Level.Check) GUI.color = CheckColor;
+            GUILayout.Label(new GUIContent(issue.title, issue.Tooltip), EditorStyles.helpBox, GUILayout.ExpandWidth(false));
+            GUI.color = old;
+            GUILayout.FlexibleSpace();
+        }
+    }
+
+    string MetricHelp(Metric m, PrefabResult r)
+    {
+        if (m.budget == null) return m.tip;
+        float value = m.value(r);
+        if (float.IsNaN(value)) return m.tip;
+        string text = $"{m.tip}\n\n{Text(value, m.format)}, budget {Text(m.budget(), m.format)}";
+        return Ratio(value, m.budget()) > 1f && m.fix.Length > 0 ? $"{text}\n\nHOW TO FIX\n{m.fix}" : text;
+    }
+
+    // Overdraw problems depend on the budgets and copies set in the window, so they are worked out here.
+    IEnumerable<FxAuditIssue> EmitterIssues(EmitterResult e)
+    {
+        if (e.peakLayers * copies > S.peakLayers) yield return FxAuditIssue.Stacks;
+        if (e.peakFill * copies > S.screenFill) yield return FxAuditIssue.Covers;
+        if (e.textures >= S.texturesPerMaterial) yield return FxAuditIssue.HeavyMaterial;
+        foreach (var issue in e.issues) yield return issue;
+    }
+
+    static void OpenEmitter(PrefabResult r, string transformPath)
+    {
+        var asset = AssetDatabase.LoadAssetAtPath<GameObject>(r.path);
+        if (!asset || !AssetDatabase.OpenAsset(asset)) return;
+        var stage = UnityEditor.SceneManagement.PrefabStageUtility.GetCurrentPrefabStage();
+        if (stage == null || stage.assetPath != r.path) return;
+        var root = stage.prefabContentsRoot.transform;
+        var target = transformPath.Length == 0 ? root : root.Find(transformPath);
+        if (target) Selection.activeGameObject = target.gameObject;
     }
 
     static string Text(float value, string format) => float.IsNaN(value) ? "-" : value.ToString(format);
@@ -438,7 +523,7 @@ public class FxPerformanceAuditor : EditorWindow
 
             MeasureLayers(steps, sims, result);
             if (HasView) MeasureFill(steps, sims, result);
-            foreach (var sim in sims) AddFlags(sim);
+            foreach (var sim in sims) AddScanNotes(sim);
         }
         finally
         {
@@ -570,9 +655,12 @@ public class FxPerformanceAuditor : EditorWindow
         {
             ps = ps,
             renderer = r,
-            result = new EmitterResult { path = ps.transform == root ? root.name : AnimationUtility.CalculateTransformPath(ps.transform, root) },
+            result = new EmitterResult(),
             buffer = new ParticleSystem.Particle[Mathf.Max(1, ps.main.maxParticles)]
         };
+
+        sim.result.transformPath = AnimationUtility.CalculateTransformPath(ps.transform, root);
+        sim.result.path = ps.transform == root ? root.name : sim.result.transformPath;
 
         var mat = r ? r.sharedMaterial : null;
         bool draws = r && r.enabled && r.renderMode != ParticleSystemRenderMode.None;
@@ -581,10 +669,10 @@ public class FxPerformanceAuditor : EditorWindow
         sim.trisPerParticle = TrisPerParticle(r);
         sim.counted = draws && !opaque && ps.gameObject.activeInHierarchy;
 
-        if (!ps.gameObject.activeInHierarchy) sim.result.flags.Add("inactive, not counted");
-        else if (!draws) sim.result.flags.Add("not rendered");
-        else if (opaque) sim.result.flags.Add("opaque, not counted");
-        if (draws && !mat) sim.result.flags.Add("missing material");
+        if (!ps.gameObject.activeInHierarchy) sim.result.issues.Add(FxAuditIssue.Inactive);
+        else if (!draws) sim.result.issues.Add(FxAuditIssue.NotRendered);
+        else if (opaque) sim.result.issues.Add(FxAuditIssue.Opaque);
+        if (draws && !mat) sim.result.issues.Add(FxAuditIssue.MissingMaterial);
 
         if (mat && mat.shader)
         {
@@ -607,37 +695,37 @@ public class FxPerformanceAuditor : EditorWindow
     static int ModuleFlags(Sim sim)
     {
         var ps = sim.ps;
-        var flags = sim.result.flags;
+        var issues = sim.result.issues;
         int costly = 0;
-        void Costly(bool on, string text) { if (on) { costly++; flags.Add(text); } }
-        void Note(bool on, string text) { if (on) flags.Add(text); }
+        void Costly(bool on, FxAuditIssue issue) { if (on) { costly++; issues.Add(issue); } }
+        void Note(bool on, FxAuditIssue issue) { if (on) issues.Add(issue); }
 
-        Costly(ps.collision.enabled && ps.collision.type == ParticleSystemCollisionType.World, "WORLD COLLISION");
-        Costly(ps.lights.enabled, "PARTICLE LIGHTS");
-        Costly(ps.trails.enabled, "TRAILS (overdraw not counted)");
-        Costly(ps.externalForces.enabled, "EXTERNAL FORCES");
-        Costly(ps.noise.enabled && (ps.noise.octaveCount > 1 || ps.noise.quality == ParticleSystemNoiseQuality.High), "EXPENSIVE NOISE");
-        Note(!sim.procedural, "CAN'T CULL: " + CullBlockers(ps));
-        Note(ps.main.loop && ps.main.prewarm, sim.procedural ? "prewarm" : "PREWARM WITHOUT CULLING SUPPORT (slow to spawn)");
-        Note(ps.main.loop && ps.main.cullingMode == ParticleSystemCullingMode.AlwaysSimulate, "set to always simulate off screen");
+        Costly(ps.collision.enabled && ps.collision.type == ParticleSystemCollisionType.World, FxAuditIssue.WorldCollision);
+        Costly(ps.lights.enabled, FxAuditIssue.Lights);
+        Costly(ps.trails.enabled, FxAuditIssue.Trails);
+        Costly(ps.externalForces.enabled, FxAuditIssue.Forces);
+        Costly(ps.noise.enabled && (ps.noise.octaveCount > 1 || ps.noise.quality == ParticleSystemNoiseQuality.High), FxAuditIssue.Noise);
+        if (!sim.procedural) issues.Add(FxAuditIssue.CantCull(CullBlockers(ps)));
+        Note(ps.main.loop && ps.main.prewarm, sim.procedural ? FxAuditIssue.Prewarm : FxAuditIssue.SlowPrewarm);
+        Note(ps.main.loop && ps.main.cullingMode == ParticleSystemCullingMode.AlwaysSimulate, FxAuditIssue.AlwaysSimulate);
 
         var r = sim.renderer;
         if (!sim.draws) return costly;
-        Note(r.sortMode != ParticleSystemSortMode.None, "sorts particles every frame");
-        Note(r.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.Off, "casts shadows");
+        Note(r.sortMode != ParticleSystemSortMode.None, FxAuditIssue.Sorting);
+        Note(r.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.Off, FxAuditIssue.Shadows);
         if (r.renderMode == ParticleSystemRenderMode.Mesh)
         {
-            Note(!r.enableGPUInstancing, "MESH WITHOUT GPU INSTANCING");
-            Note(r.mesh && !r.mesh.isReadable, "mesh needs Read/Write enabled");
+            Note(!r.enableGPUInstancing, FxAuditIssue.NoInstancing);
+            Note(r.mesh && !r.mesh.isReadable, FxAuditIssue.MeshNotReadable);
         }
         var mat = r.sharedMaterial;
         if (mat && mat.shader)
         {
             string shader = mat.shader.name;
-            Note(shader.IndexOf("Lit", StringComparison.Ordinal) >= 0 && shader.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) < 0, "LIT SHADER");
-            Note(mat.IsKeywordEnabled("_ALPHATEST_ON"), "alpha clipping");
-            Note(mat.IsKeywordEnabled("_SOFTPARTICLES_ON"), "soft particles (reads depth)");
-            Note(mat.IsKeywordEnabled("_DISTORTION_ON"), "distortion (reads scene color)");
+            Note(shader.IndexOf("Lit", StringComparison.Ordinal) >= 0 && shader.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) < 0, FxAuditIssue.LitShader);
+            Note(mat.IsKeywordEnabled("_ALPHATEST_ON"), FxAuditIssue.AlphaClip);
+            Note(mat.IsKeywordEnabled("_SOFTPARTICLES_ON"), FxAuditIssue.SoftParticles);
+            Note(mat.IsKeywordEnabled("_DISTORTION_ON"), FxAuditIssue.Distortion);
         }
         return costly;
     }
@@ -660,7 +748,7 @@ public class FxPerformanceAuditor : EditorWindow
         Add(ps.subEmitters.enabled, "sub-emitters");
         Add(ps.noise.enabled, "noise");
         Add(ps.trails.enabled, "trails");
-        return why.Count > 0 ? string.Join(", ", why) : "see the icon in the Inspector";
+        return why.Count > 0 ? string.Join(", ", why) : "unknown, hover the icon at the top right of the Particle System component";
     }
 
     static void DescribeAssets(GameObject root, PrefabResult result)
@@ -677,21 +765,20 @@ public class FxPerformanceAuditor : EditorWindow
         result.materials = materials.Count;
         result.textureMB = textures.Sum(x => UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(x)) / (1024f * 1024f);
 
-        var notes = new List<string>();
+        var issues = result.issues;
         var big = textures.Where(x => Mathf.Max(x.width, x.height) > 1024).Select(x => $"{x.name} {x.width}x{x.height}").ToArray();
-        if (big.Length > 0) notes.Add("Large textures: " + string.Join(", ", big));
+        if (big.Length > 0) issues.Add(FxAuditIssue.LargeTextures(string.Join("\n", big)));
         var raw = textures.OfType<Texture2D>()
             .Where(x => !UnityEngine.Experimental.Rendering.GraphicsFormatUtility.IsCompressedFormat(x.graphicsFormat)).Select(x => x.name).ToArray();
-        if (raw.Length > 0) notes.Add("Uncompressed textures: " + string.Join(", ", raw));
+        if (raw.Length > 0) issues.Add(FxAuditIssue.UncompressedTextures(string.Join("\n", raw)));
         var readable = textures.Where(x => x.isReadable).Select(x => x.name).ToArray();
-        if (readable.Length > 0) notes.Add("Read/Write textures (extra memory): " + string.Join(", ", readable));
+        if (readable.Length > 0) issues.Add(FxAuditIssue.ReadableTextures(string.Join("\n", readable)));
         int others = renderers.Count(x => !(x is ParticleSystemRenderer));
-        if (others > 0) notes.Add($"{others} non-particle renderer(s), only their materials and textures are counted");
+        if (others > 0) issues.Add(FxAuditIssue.OtherRenderers(others));
         int lights = root.GetComponentsInChildren<Light>(true).Length;
-        if (lights > 0) notes.Add($"{lights} Light component(s)");
+        if (lights > 0) issues.Add(FxAuditIssue.LightComponents(lights));
         int animators = root.GetComponentsInChildren<Animator>(true).Length;
-        if (animators > 0) notes.Add($"{animators} Animator(s)");
-        result.notes = string.Join("\n", notes);
+        if (animators > 0) issues.Add(FxAuditIssue.Animators(animators));
     }
 
     // Textures assigned on the material. A proxy for shader cost, not an instruction count.
@@ -781,18 +868,15 @@ public class FxPerformanceAuditor : EditorWindow
         }
     }
 
-    void AddFlags(Sim sim)
+    static void AddScanNotes(Sim sim)
     {
-        var e = sim.result;
         if (!sim.counted) return;
         var ps = sim.ps;
-        if (e.peakLayers * copies > S.peakLayers) e.flags.Add("STACKS DEEP");
-        if (e.peakFill * copies > S.screenFill) e.flags.Add("COVERS A LOT");
-        if (e.textures >= S.texturesPerMaterial) e.flags.Add("HEAVY MATERIAL");
-        if (e.peakAlive == 0) e.flags.Add("emitted nothing (script or event driven?)");
-        if (e.peakAlive >= ps.main.maxParticles) e.flags.Add("hits Max Particles");
-        if (ps.emission.enabled && ps.emission.rateOverDistance.constantMax > 0f) e.flags.Add("rate over distance not simulated");
-        if (sim.renderer.renderMode == ParticleSystemRenderMode.Mesh) e.flags.Add("mesh, estimated from bounds");
+        var e = sim.result;
+        if (e.peakAlive == 0) e.issues.Add(FxAuditIssue.Empty);
+        if (e.peakAlive > 0 && e.peakAlive >= ps.main.maxParticles) e.issues.Add(FxAuditIssue.HitsMax);
+        if (ps.emission.enabled && ps.emission.rateOverDistance.constantMax > 0f) e.issues.Add(FxAuditIssue.OverDistance);
+        if (sim.renderer.renderMode == ParticleSystemRenderMode.Mesh) e.issues.Add(FxAuditIssue.MeshEstimate);
     }
 
     // --------------------------------------------------------------- CSV
@@ -803,7 +887,7 @@ public class FxPerformanceAuditor : EditorWindow
         if (string.IsNullOrEmpty(file)) return;
         var sb = new StringBuilder();
         sb.AppendLine("prefab," + string.Join(",", metrics.Select(m => Q(m.name))) +
-                      ",emitter,layers,avg_layers,fill,particles,largest_units,textures,shader,flags");
+                      ",emitter,layers,avg_layers,fill,particles,largest_units,textures,shader,problems,prefab_problems");
         foreach (var r in results)
         {
             string prefab = Q(r.path) + "," + string.Join(",", metrics.Select(m => N(m.value(r))));
@@ -811,7 +895,8 @@ public class FxPerformanceAuditor : EditorWindow
                 sb.AppendLine(string.Join(",", new[]
                 {
                     prefab, Q(e.path), N(e.peakLayers * copies), N(e.averageLayers * copies), N(e.peakFill * copies),
-                    (e.peakAlive * copies).ToString(), N(e.largest), e.textures.ToString(), Q(e.shader), Q(string.Join("; ", e.flags))
+                    (e.peakAlive * copies).ToString(), N(e.largest), e.textures.ToString(), Q(e.shader), Q(string.Join("; ", EmitterIssues(e).Select(x => x.title))),
+                    Q(string.Join("; ", r.issues.Select(x => x.title)))
                 }));
         }
         File.WriteAllText(file, sb.ToString());
