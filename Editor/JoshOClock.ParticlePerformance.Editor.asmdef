@@ -1,0 +1,7 @@
+{
+    "name": "JoshOClock.ParticlePerformance.Editor",
+    "references": [],
+    "includePlatforms": ["Editor"],
+    "excludePlatforms": [],
+    "autoReferenced": true
+}
