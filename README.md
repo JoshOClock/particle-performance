@@ -9,7 +9,7 @@ Early version. Targets Unity 6.
 In Unity, open **Window > Package Manager > + > Install package from git URL** and enter:
 
 ```
-https://github.com/JoshOClock/particle-perforrmance.git
+https://github.com/JoshOClock/particle-performance.git
 ```
 
 Or copy `Editor/FxPerformanceAuditor.cs` into any `Editor` folder. It's one file.
