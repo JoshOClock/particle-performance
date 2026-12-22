@@ -18,15 +18,23 @@ public class FxPerformanceAuditor : EditorWindow
 
     static readonly Metric[] Metrics =
     {
-        //         name         budget  format  effect value           emitter value      fix
-        new Metric("Layers",    6f,     "0.0",  r => r.layers,         e => e.layers,     "Merge or remove emitters covering the same area. Lower rate or lifetime."),
-        new Metric("Fill",      0.5f,   "0.00", r => r.fill,           e => e.fill,       "Lower Start Size or particle count. Crop empty texture space."),
-        new Metric("Particles", 150f,   "0",    r => r.particles,      e => e.particles,  "Lower rate, burst count or lifetime."),
-        new Metric("Emitters",  8f,     "0",    r => r.emitters.Count, null,              "Merge similar emitters."),
-        new Metric("No cull",   2f,     "0",    r => r.noCull,         null,              "Expand to see the cause. Local simulation space often fixes it."),
-        new Metric("Draws",     8f,     "0",    r => r.draws,          null,              "Merge emitters or share materials."),
-        new Metric("Tris",      5000f,  "0",    r => r.tris,           null,              "Use billboards or simpler meshes."),
-        new Metric("Tex MB",    4f,     "0.0",  r => r.textureMB,      null,              "Lower texture Max Size. Check compression."),
+        //         name         budget  format  effect value           emitter value      fix, then what the column means
+        new Metric("Layers",    6f,     "0.0",  r => r.layers,         e => e.layers,     "Merge or remove emitters covering the same area. Lower rate or lifetime.",
+            "Overdraw at the worst spot: how many transparent layers this effect stacks on one pixel. High = merge or remove emitters."),
+        new Metric("Fill",      0.5f,   "0.00", r => r.fill,           e => e.fill,       "Lower Start Size or particle count. Crop empty texture space.",
+            "Total overdraw: every transparent pixel drawn in a frame. 1 = one full screen. The best guide to GPU cost."),
+        new Metric("Particles", 150f,   "0",    r => r.particles,      e => e.particles,  "Lower rate, burst count or lifetime.",
+            "Most particles alive at once. Mainly CPU cost."),
+        new Metric("Emitters",  8f,     "0",    r => r.emitters.Count, null,              "Merge similar emitters.",
+            "Particle systems in the effect. Each one adds CPU cost and usually a draw call."),
+        new Metric("No cull",   2f,     "0",    r => r.noCull,         null,              "Expand to see the cause. Local simulation space often fixes it.",
+            "Emitters Unity keeps simulating when they are off screen."),
+        new Metric("Draws",     8f,     "0",    r => r.draws,          null,              "Merge emitters or share materials.",
+            "Most draw calls at once, before batching."),
+        new Metric("Tris",      5000f,  "0",    r => r.tris,           null,              "Use billboards or simpler meshes.",
+            "Most triangles at once. A normal particle is 2."),
+        new Metric("Tex MB",    4f,     "0.0",  r => r.textureMB,      null,              "Lower texture Max Size. Check compression.",
+            "Memory used by the effect's textures. Editor estimate. Textures shared with other effects count in full."),
     };
 
     const float DefaultCameraZ = -200f, DefaultFov = 60f, DefaultAspect = 9f / 19.5f;
@@ -43,12 +51,12 @@ public class FxPerformanceAuditor : EditorWindow
 
     class Metric
     {
-        public readonly string name, format, fix;
+        public readonly string name, format, fix, meaning;
         public readonly float budget;
         public readonly Func<Result, float> value;
         public readonly Func<Emitter, float> emitterValue; // null = effect only
 
-        public Metric(string name, float budget, string format, Func<Result, float> value, Func<Emitter, float> emitterValue, string fix)
+        public Metric(string name, float budget, string format, Func<Result, float> value, Func<Emitter, float> emitterValue, string fix, string meaning)
         {
             this.name = name;
             this.budget = budget;
@@ -56,6 +64,7 @@ public class FxPerformanceAuditor : EditorWindow
             this.value = value;
             this.emitterValue = emitterValue;
             this.fix = fix;
+            this.meaning = meaning;
         }
     }
 
@@ -251,7 +260,7 @@ public class FxPerformanceAuditor : EditorWindow
         table.columns.reorderable = true;
         table.columns.resizable = true;
 
-        AddColumn("Status", 28, (cell, row) =>
+        AddColumn("Status", 28, "\u2714 within budget\n\u26A0 over budget\n\u2716 more than double the budget", (cell, row) =>
         {
             if (row.emitter != null) return;
             float worst = row.result.Worst;
@@ -261,13 +270,13 @@ public class FxPerformanceAuditor : EditorWindow
             cell.style.unityTextAlign = TextAnchor.MiddleCenter;
             Tint(cell, worst, Green);
         }, "");
-        AddColumn("Effect", 220, (cell, row) =>
+        AddColumn("Effect", 220, "The effect prefab. Expand it to see its emitters. Double-click to open.", (cell, row) =>
         {
             cell.text = row.emitter == null ? row.result.Name : row.emitter.name;
             cell.tooltip = (row.emitter == null ? row.result.path : row.emitter.path) + "\nDouble-click to open.";
         });
         foreach (var m in Metrics)
-            AddColumn(m.name, 65, (cell, row) =>
+            AddColumn(m.name, 65, $"{m.meaning}\n\nBudget: {m.budget}", (cell, row) =>
             {
                 if (row.emitter != null && m.emitterValue == null) return;
                 float value = row.emitter == null ? m.value(row.result) : m.emitterValue(row.emitter);
@@ -275,7 +284,7 @@ public class FxPerformanceAuditor : EditorWindow
                 cell.tooltip = $"Budget {m.budget} per effect. {m.fix}";
                 Tint(cell, value / m.budget, StyleKeyword.Null);
             });
-        AddColumn("Problems", 350, (cell, row) =>
+        AddColumn("Problems", 350, "Settings that cost performance. Hover a row for the fixes.", (cell, row) =>
         {
             var issues = row.emitter == null ? row.result.issues : row.emitter.issues;
             cell.text = string.Join("  |  ", issues.Select(x => x.label));
@@ -288,7 +297,7 @@ public class FxPerformanceAuditor : EditorWindow
         rootVisualElement.Add(table);
     }
 
-    void AddColumn(string name, float width, Action<Label, Row> bind, string title = null)
+    void AddColumn(string name, float width, string help, Action<Label, Row> bind, string title = null)
     {
         table.columns.Add(new Column
         {
@@ -297,6 +306,16 @@ public class FxPerformanceAuditor : EditorWindow
             width = width,
             minWidth = Mathf.Min(40f, width),
             sortable = true,
+            makeHeader = () =>
+            {
+                var header = new Label(title ?? name) { tooltip = help };
+                header.style.flexGrow = 1;
+                header.style.overflow = Overflow.Hidden;
+                header.style.textOverflow = TextOverflow.Ellipsis;
+                header.style.unityTextAlign = TextAnchor.MiddleLeft;
+                return header;
+            },
+            bindHeader = _ => { }, // text and tooltip never change
             makeCell = () =>
             {
                 var label = new Label();
