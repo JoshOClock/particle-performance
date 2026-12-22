@@ -8,78 +8,98 @@ using System.IO;
 using System.Linq;
 using UnityEditor;
 using UnityEditor.SceneManagement;
+using UnityEditor.UIElements;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 public class FxPerformanceAuditor : EditorWindow
 {
     // ---- Project settings: edit these ----
 
-    static readonly float ScreenHeight = 0f; // world units, top to bottom, where FX play. 0 = Fill is blank. Use Measure to get it.
-    static readonly float ScreenAspect = 9f / 19.5f;
-
-    static readonly Column[] Columns =
+    static readonly Metric[] Metrics =
     {
-        //         name         budget  format  value                  fix
-        new Column("Layers",    6f,     "0.0",  r => r.layers,         "Merge or remove emitters covering the same area. Lower rate or lifetime."),
-        new Column("Fill",      0.5f,   "0.00", r => r.fill,           "Lower Start Size or particle count. Crop empty texture space."),
-        new Column("Particles", 150f,   "0",    r => r.particles,      "Lower rate, burst count or lifetime."),
-        new Column("Emitters",  8f,     "0",    r => r.emitters.Count, "Merge similar emitters."),
-        new Column("No cull",   2f,     "0",    r => r.noCull,         "Expand to see the cause. Local simulation space often fixes it."),
-        new Column("Draws",     8f,     "0",    r => r.draws,          "Merge emitters or share materials."),
-        new Column("Tris",      5000f,  "0",    r => r.tris,           "Use billboards or simpler meshes."),
-        new Column("Tex MB",    4f,     "0.0",  r => r.textureMB,      "Lower texture Max Size. Check compression."),
+        //         name         budget  format  effect value           emitter value      fix
+        new Metric("Layers",    6f,     "0.0",  r => r.layers,         e => e.layers,     "Merge or remove emitters covering the same area. Lower rate or lifetime."),
+        new Metric("Fill",      0.5f,   "0.00", r => r.fill,           e => e.fill,       "Lower Start Size or particle count. Crop empty texture space."),
+        new Metric("Particles", 150f,   "0",    r => r.particles,      e => e.particles,  "Lower rate, burst count or lifetime."),
+        new Metric("Emitters",  8f,     "0",    r => r.emitters.Count, null,              "Merge similar emitters."),
+        new Metric("No cull",   2f,     "0",    r => r.noCull,         null,              "Expand to see the cause. Local simulation space often fixes it."),
+        new Metric("Draws",     8f,     "0",    r => r.draws,          null,              "Merge emitters or share materials."),
+        new Metric("Tris",      5000f,  "0",    r => r.tris,           null,              "Use billboards or simpler meshes."),
+        new Metric("Tex MB",    4f,     "0.0",  r => r.textureMB,      null,              "Lower texture Max Size. Check compression."),
     };
 
+    const float DefaultCameraZ = -200f, DefaultFov = 60f, DefaultAspect = 9f / 19.5f;
     const int HeavyTextureCount = 3;
     const int LargeTextureSize = 1024;
     const float MaxSeconds = 5f;
 
     // --------------------------------------
 
+    const string SavePath = "Library/FxPerformanceAudit.json";
     const int Grid = 64;
     const float Step = 0.1f;
-    const float NameWidth = 220f, StatusWidth = 55f, ColumnWidth = 62f;
     static readonly Color Red = new Color(1f, 0.45f, 0.4f), Orange = new Color(1f, 0.8f, 0.4f), Green = new Color(0.55f, 0.9f, 0.55f);
 
-    class Column
+    class Metric
     {
         public readonly string name, format, fix;
         public readonly float budget;
         public readonly Func<Result, float> value;
+        public readonly Func<Emitter, float> emitterValue; // null = effect only
 
-        public Column(string name, float budget, string format, Func<Result, float> value, string fix)
+        public Metric(string name, float budget, string format, Func<Result, float> value, Func<Emitter, float> emitterValue, string fix)
         {
             this.name = name;
             this.budget = budget;
             this.format = format;
             this.value = value;
+            this.emitterValue = emitterValue;
             this.fix = fix;
         }
-
-        public float Ratio(Result r) => float.IsNaN(value(r)) ? 0f : value(r) / budget;
     }
 
+    // Everything saved to Library, so a scan survives closing the window or restarting Unity.
+    [Serializable]
+    class SaveData
+    {
+        public string folder = "", scanned = "";
+        public float cameraZ = DefaultCameraZ, fov = DefaultFov, aspect = DefaultAspect;
+        public List<Result> results = new List<Result>();
+    }
+
+    [Serializable]
     class Result
     {
         public string path;
-        public float layers, fill = float.NaN, textureMB;
+        public float layers, fill, textureMB;
         public int particles, noCull, draws, tris;
-        public bool open;
-        public readonly List<Emitter> emitters = new List<Emitter>();
-        public readonly List<GUIContent> issues = new List<GUIContent>();
-        public float Worst => Columns.Max(c => c.Ratio(this));
+        public List<Emitter> emitters = new List<Emitter>();
+        public List<Issue> issues = new List<Issue>();
+        public string Name => Path.GetFileNameWithoutExtension(path);
+        public float Worst => Metrics.Max(m => m.value(this) / m.budget);
     }
 
+    [Serializable]
     class Emitter
     {
-        public ParticleSystem ps; // only valid during the scan
-        public ParticleSystemRenderer renderer;
-        public ParticleSystem.Particle[] buffer;
         public string name, path;
-        public bool draws, transparent;
-        public int trisEach, particles;
-        public float layers, fill = float.NaN;
-        public readonly List<GUIContent> issues = new List<GUIContent>();
+        public int particles;
+        public float layers, fill;
+        public List<Issue> issues = new List<Issue>();
+
+        // Only used during the scan.
+        [NonSerialized] public ParticleSystem ps;
+        [NonSerialized] public ParticleSystemRenderer renderer;
+        [NonSerialized] public ParticleSystem.Particle[] buffer;
+        [NonSerialized] public bool draws, transparent;
+        [NonSerialized] public int trisEach;
+    }
+
+    [Serializable]
+    class Issue
+    {
+        public string label, fix;
     }
 
     struct Quad
@@ -88,148 +108,276 @@ public class FxPerformanceAuditor : EditorWindow
         public Rect rect;
     }
 
-    [SerializeField] DefaultAsset folder;
-    readonly List<Result> results = new List<Result>();
-    int sortColumn = -1; // -1 = furthest over budget
-    Vector2 scroll;
+    // A table row: an effect, or one of its emitters.
+    class Row
+    {
+        public Result result;
+        public Emitter emitter;
+    }
+
+    SaveData data = new SaveData();
+    string search = "";
+    MultiColumnTreeView table;
+    Label status;
+
+    float ScreenHeight => 2f * Mathf.Max(0.01f, Mathf.Abs(data.cameraZ)) * Mathf.Tan(data.fov * 0.5f * Mathf.Deg2Rad);
 
     [MenuItem("Window/Analysis/FX Performance Auditor")]
     static void Open() => GetWindow<FxPerformanceAuditor>("FX Performance");
 
     [MenuItem("Assets/Audit FX Performance")]
     static void AuditSelection() =>
-        GetWindow<FxPerformanceAuditor>("FX Performance").Scan(Selection.assetGUIDs.Select(AssetDatabase.GUIDToAssetPath));
+        GetWindow<FxPerformanceAuditor>("FX Performance").Scan(Selection.assetGUIDs.Select(AssetDatabase.GUIDToAssetPath), true);
+
+    // ------------------------------------------------------- Save / load
+
+    void OnEnable()
+    {
+        try
+        {
+            if (File.Exists(SavePath)) data = JsonUtility.FromJson<SaveData>(File.ReadAllText(SavePath)) ?? new SaveData();
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"FX Performance Auditor could not read {SavePath}: {ex.Message}");
+        }
+    }
+
+    void Save() => File.WriteAllText(SavePath, JsonUtility.ToJson(data, true));
 
     // ------------------------------------------------------------ Window
 
-    void OnGUI()
+    void CreateGUI()
     {
-        using (new EditorGUILayout.HorizontalScope())
+        rootVisualElement.Clear();
+
+        var top = Bar();
+        var folder = new ObjectField("Folder") { objectType = typeof(DefaultAsset), allowSceneObjects = false };
+        folder.style.flexGrow = 1;
+        folder.value = AssetDatabase.LoadAssetAtPath<DefaultAsset>(data.folder);
+        folder.RegisterValueChangedCallback(e =>
         {
-            folder = (DefaultAsset)EditorGUILayout.ObjectField("Folder", folder, typeof(DefaultAsset), false);
-            using (new EditorGUI.DisabledScope(!folder || EditorApplication.isPlayingOrWillChangePlaymode))
-                if (GUILayout.Button("Scan", GUILayout.Width(80)))
-                {
-                    Scan(new[] { AssetDatabase.GetAssetPath(folder) });
-                    GUIUtility.ExitGUI();
-                }
-            if (ScreenHeight <= 0f && GUILayout.Button(new GUIContent("Measure",
-                    "Select an object where FX play in a gameplay scene, then click to get the ScreenHeight value for the top of the script."), GUILayout.Width(80)))
-                Measure();
+            data.folder = AssetDatabase.GetAssetPath(e.newValue);
+            Save();
+        });
+        top.Add(folder);
+        top.Add(new Button(() => { if (data.folder.Length > 0) Scan(new[] { data.folder }, false); }) { text = "Scan" });
+
+        var camera = Bar();
+        var z = Number(camera, "Camera Z", "Distance from the FX. -200 and 200 mean the same.", () => data.cameraZ, v => data.cameraZ = v);
+        var fov = Number(camera, "FOV", "Vertical field of view, in degrees.", () => data.fov, v => data.fov = Mathf.Clamp(v, 1f, 179f));
+        var aspect = Number(camera, "Aspect", "Screen width / height.", () => data.aspect, v => data.aspect = Mathf.Max(0.1f, v));
+        camera.Add(new Button(() =>
+        {
+            if (!CopyMainCamera()) return;
+            z.SetValueWithoutNotify(data.cameraZ);
+            fov.SetValueWithoutNotify(data.fov);
+            aspect.SetValueWithoutNotify(data.aspect);
+        }) { text = "Copy Main Camera", tooltip = "Uses the distance to the selected scene object, or the camera's own Z if nothing is selected." });
+
+        var find = Bar();
+        var searchField = new ToolbarSearchField { tooltip = "Finds effects, emitters and problems." };
+        searchField.style.flexGrow = 1;
+        searchField.RegisterValueChangedCallback(e =>
+        {
+            search = e.newValue ?? "";
+            Refresh();
+        });
+        find.Add(searchField);
+        status = new Label();
+        status.style.unityTextAlign = TextAnchor.MiddleLeft;
+        find.Add(status);
+
+        BuildTable();
+        Refresh();
+    }
+
+    VisualElement Bar()
+    {
+        var bar = new VisualElement();
+        bar.style.flexDirection = FlexDirection.Row;
+        bar.style.flexShrink = 0;
+        bar.style.marginTop = 2;
+        rootVisualElement.Add(bar);
+        return bar;
+    }
+
+    FloatField Number(VisualElement parent, string label, string tip, Func<float> get, Action<float> set)
+    {
+        var field = new FloatField(label) { value = get(), isDelayed = true, tooltip = tip + " Rescan after changing it." };
+        field.labelElement.style.minWidth = 0;
+        field.style.width = 130;
+        field.RegisterValueChangedCallback(e =>
+        {
+            set(e.newValue);
+            field.SetValueWithoutNotify(get());
+            Save();
+        });
+        parent.Add(field);
+        return field;
+    }
+
+    bool CopyMainCamera()
+    {
+        var cam = Camera.main;
+        if (!cam)
+        {
+            ShowNotification(new GUIContent("No Main Camera in the open scenes"));
+            return false;
         }
-        if (results.Count == 0) return;
+        var target = Selection.activeTransform;
+        float distance = target && target != cam.transform
+            ? Vector3.Dot(target.position - cam.transform.position, cam.transform.forward)
+            : cam.transform.position.z;
+        data.cameraZ = -Mathf.Max(0.01f, Mathf.Abs(distance));
+        data.fov = cam.orthographic // same visible height as the orthographic camera
+            ? 2f * Mathf.Atan(cam.orthographicSize / -data.cameraZ) * Mathf.Rad2Deg
+            : cam.fieldOfView;
+        data.aspect = cam.aspect;
+        Save();
+        return true;
+    }
 
-        scroll = EditorGUILayout.BeginScrollView(scroll);
-        using (new EditorGUILayout.HorizontalScope())
+    void BuildTable()
+    {
+        table = new MultiColumnTreeView
         {
-            GUILayout.Label("Effect", GUILayout.Width(NameWidth));
-            Header("Status", -1, StatusWidth);
-            for (int i = 0; i < Columns.Length; i++) Header(Columns[i].name, i, ColumnWidth);
-        }
-        foreach (var r in results) DrawResult(r);
-        EditorGUILayout.EndScrollView();
-    }
+            viewDataKey = "fx-performance-table", // remembers column order and widths
+            fixedItemHeight = 20,
+            showAlternatingRowBackgrounds = AlternatingRowBackground.ContentOnly,
+            sortingMode = ColumnSortingMode.Custom
+        };
+        table.style.flexGrow = 1;
+        table.columns.reorderable = true;
+        table.columns.resizable = true;
 
-    void Header(string label, int column, float width)
-    {
-        if (!GUILayout.Button(label, EditorStyles.toolbarButton, GUILayout.Width(width))) return;
-        sortColumn = column;
-        Sort();
-        GUIUtility.ExitGUI();
-    }
-
-    void Sort()
-    {
-        Func<Result, float> key = r => sortColumn < 0 ? r.Worst : Columns[sortColumn].Ratio(r);
-        results.Sort((a, b) => key(b).CompareTo(key(a)));
-    }
-
-    static void DrawResult(Result r)
-    {
-        using (new EditorGUILayout.HorizontalScope())
+        AddColumn("Effect", 220, (cell, row) =>
         {
-            var rect = GUILayoutUtility.GetRect(NameWidth, EditorGUIUtility.singleLineHeight, GUILayout.Width(NameWidth));
-            r.open = EditorGUI.Foldout(rect, r.open, new GUIContent(Path.GetFileNameWithoutExtension(r.path), r.path), true);
-            float worst = r.Worst;
-            Tinted(worst, Green, new GUIContent(worst > 2f ? "FIX" : worst > 1f ? "CHECK" : "OK"), StatusWidth);
-            foreach (var c in Columns)
+            cell.text = row.emitter == null ? row.result.Name : row.emitter.name;
+            cell.tooltip = (row.emitter == null ? row.result.path : row.emitter.path) + "\nDouble-click to open.";
+        });
+        AddColumn("Status", 60, (cell, row) =>
+        {
+            if (row.emitter != null) return;
+            float worst = row.result.Worst;
+            cell.text = worst > 2f ? "FIX" : worst > 1f ? "CHECK" : "OK";
+            Tint(cell, worst, Green);
+        });
+        foreach (var m in Metrics)
+            AddColumn(m.name, 65, (cell, row) =>
             {
-                float value = c.value(r);
-                string text = float.IsNaN(value) ? "-" : value.ToString(c.format);
-                Tinted(c.Ratio(r), GUI.color, new GUIContent(text, $"Budget {c.budget}. {c.fix}"), ColumnWidth);
-            }
-        }
-        if (!r.open) return;
-
-        Issues(r.issues, 16f);
-        foreach (var e in r.emitters)
+                if (row.emitter != null && m.emitterValue == null) return;
+                float value = row.emitter == null ? m.value(row.result) : m.emitterValue(row.emitter);
+                cell.text = value.ToString(m.format);
+                cell.tooltip = $"Budget {m.budget} per effect. {m.fix}";
+                Tint(cell, value / m.budget, StyleKeyword.Null);
+            });
+        AddColumn("Problems", 350, (cell, row) =>
         {
-            using (new EditorGUILayout.HorizontalScope())
+            var issues = row.emitter == null ? row.result.issues : row.emitter.issues;
+            cell.text = string.Join("  |  ", issues.Select(x => x.label));
+            cell.tooltip = string.Join("\n\n", issues.Select(x => $"{x.label}\n{x.fix}"));
+        });
+        table.columns.primaryColumnName = "Effect";
+
+        table.columnSortingChanged += Refresh;
+        table.itemsChosen += items => { foreach (var item in items.OfType<Row>()) OpenRow(item); };
+        rootVisualElement.Add(table);
+    }
+
+    void AddColumn(string title, float width, Action<Label, Row> bind)
+    {
+        table.columns.Add(new Column
+        {
+            name = title,
+            title = title,
+            width = width,
+            minWidth = 40,
+            sortable = true,
+            makeCell = () =>
             {
-                GUILayout.Space(16f);
-                if (GUILayout.Button(e.name, EditorStyles.linkLabel))
-                {
-                    Select(r, e);
-                    GUIUtility.ExitGUI();
-                }
-                string fill = float.IsNaN(e.fill) ? "" : $"   fill {e.fill:0.00}";
-                GUILayout.Label($"layers {e.layers:0.0}{fill}   particles {e.particles}", EditorStyles.miniLabel);
-                GUILayout.FlexibleSpace();
+                var label = new Label();
+                label.style.overflow = Overflow.Hidden; // never spill into the next column
+                label.style.textOverflow = TextOverflow.Ellipsis;
+                label.style.whiteSpace = WhiteSpace.NoWrap;
+                label.style.unityTextAlign = TextAnchor.MiddleLeft;
+                label.style.flexGrow = 1;
+                label.style.flexShrink = 1;
+                label.style.minWidth = 0;
+                return label;
+            },
+            bindCell = (element, index) =>
+            {
+                var label = (Label)element; // cells are reused, so clear the old values
+                label.text = label.tooltip = "";
+                label.style.color = StyleKeyword.Null;
+                bind(label, table.GetItemDataForIndex<Row>(index));
             }
-            Issues(e.issues, 32f);
-        }
-        EditorGUILayout.Space(6);
+        });
     }
 
-    static void Tinted(float ratio, Color normal, GUIContent content, float width)
-    {
-        var old = GUI.color;
-        GUI.color = ratio > 2f ? Red : ratio > 1f ? Orange : normal;
-        GUILayout.Label(content, GUILayout.Width(width));
-        GUI.color = old;
-    }
+    static void Tint(Label label, float ratio, StyleColor normal) =>
+        label.style.color = ratio > 2f ? Red : ratio > 1f ? Orange : normal;
 
-    static void Issues(List<GUIContent> issues, float indent)
+    // Applies search and sorting, then redraws.
+    void Refresh()
     {
-        if (issues.Count == 0) return;
-        using (new EditorGUILayout.HorizontalScope())
+        if (table == null) return;
+        var shown = Sorted(data.results.Where(Matches)).ToList();
+
+        var items = new List<TreeViewItemData<Row>>();
+        foreach (var r in shown)
         {
-            GUILayout.Space(indent);
-            foreach (var issue in issues) GUILayout.Label(issue, EditorStyles.helpBox, GUILayout.ExpandWidth(false));
-            GUILayout.FlexibleSpace();
+            int id = data.results.IndexOf(r) * 1000; // stable, so expanded rows stay expanded
+            var children = r.emitters.Select((e, i) => new TreeViewItemData<Row>(id + i + 1, new Row { result = r, emitter = e })).ToList();
+            items.Add(new TreeViewItemData<Row>(id, new Row { result = r }, children));
         }
+        table.SetRootItems(items);
+        table.Rebuild();
+        status.text = data.scanned.Length == 0 ? "Not scanned yet" : $"{shown.Count} of {data.results.Count} effects, scanned {data.scanned}";
     }
 
-    static void Select(Result r, Emitter e)
+    bool Matches(Result r)
     {
-        if (!AssetDatabase.OpenAsset(AssetDatabase.LoadAssetAtPath<GameObject>(r.path))) return;
+        bool Has(string text) => text.IndexOf(search.Trim(), StringComparison.OrdinalIgnoreCase) >= 0;
+        return Has(r.path) || r.issues.Any(x => Has(x.label)) || r.emitters.Any(e => Has(e.name) || e.issues.Any(x => Has(x.label)));
+    }
+
+    IEnumerable<Result> Sorted(IEnumerable<Result> list)
+    {
+        var sort = table.sortedColumns.FirstOrDefault();
+        if (sort == null) return list.OrderByDescending(r => r.Worst);
+        bool up = sort.direction == SortDirection.Ascending;
+        if (sort.columnName == "Effect") return up ? list.OrderBy(r => r.Name) : list.OrderByDescending(r => r.Name);
+
+        var metric = Metrics.FirstOrDefault(m => m.name == sort.columnName);
+        Func<Result, float> key = r => metric != null ? metric.value(r)
+            : sort.columnName == "Problems" ? r.issues.Count + r.emitters.Sum(e => e.issues.Count) : r.Worst;
+        return up ? list.OrderBy(key) : list.OrderByDescending(key);
+    }
+
+    static void OpenRow(Row row)
+    {
+        var asset = AssetDatabase.LoadAssetAtPath<GameObject>(row.result.path);
+        if (!asset || !AssetDatabase.OpenAsset(asset) || row.emitter == null) return;
         var stage = PrefabStageUtility.GetCurrentPrefabStage();
         if (stage == null) return;
         var root = stage.prefabContentsRoot.transform;
-        var target = e.path.Length == 0 ? root : root.Find(e.path);
+        var target = row.emitter.path.Length == 0 ? root : root.Find(row.emitter.path);
         if (target) Selection.activeGameObject = target.gameObject;
-    }
-
-    void Measure()
-    {
-        var cam = Camera.main;
-        var target = Selection.activeTransform;
-        if (!cam || !target)
-        {
-            ShowNotification(new GUIContent("Needs a Main Camera and a selected scene object"));
-            return;
-        }
-        float depth = Vector3.Dot(target.position - cam.transform.position, cam.transform.forward);
-        float height = cam.orthographic ? cam.orthographicSize * 2f : 2f * depth * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
-        Debug.Log($"FX Performance Auditor: set ScreenHeight = {height:0.##}f and ScreenAspect = {cam.aspect:0.###}f at the top of the script.");
-        ShowNotification(new GUIContent($"ScreenHeight = {height:0.##} (also in the Console)"));
     }
 
     // -------------------------------------------------------------- Scan
 
-    void Scan(IEnumerable<string> assetPaths)
+    // keepOthers updates just these effects and leaves the rest of the saved results alone.
+    void Scan(IEnumerable<string> assetPaths, bool keepOthers)
     {
-        results.Clear();
+        if (EditorApplication.isPlayingOrWillChangePlaymode)
+        {
+            ShowNotification(new GUIContent("Exit Play mode to scan"));
+            return;
+        }
+        var results = new List<Result>();
         var prefabs = assetPaths
             .SelectMany(p => AssetDatabase.IsValidFolder(p)
                 ? AssetDatabase.FindAssets("t:Prefab", new[] { p }).Select(AssetDatabase.GUIDToAssetPath)
@@ -239,7 +387,7 @@ public class FxPerformanceAuditor : EditorWindow
         {
             for (int i = 0; i < prefabs.Length; i++)
             {
-                if (EditorUtility.DisplayCancelableProgressBar("FX Performance Auditor", prefabs[i], (float)i / prefabs.Length)) break;
+                if (EditorUtility.DisplayCancelableProgressBar("FX Performance Auditor", prefabs[i], (float)i / prefabs.Length)) return; // cancelled, keep the last scan
                 var asset = AssetDatabase.LoadAssetAtPath<GameObject>(prefabs[i]);
                 if (!asset || !asset.GetComponentInChildren<ParticleSystem>(true)) continue;
                 try { results.Add(Audit(prefabs[i])); }
@@ -247,10 +395,15 @@ public class FxPerformanceAuditor : EditorWindow
             }
         }
         finally { EditorUtility.ClearProgressBar(); }
-        Sort();
+
+        if (keepOthers) results.AddRange(data.results.Where(old => !prefabs.Contains(old.path)));
+        data.results = results;
+        data.scanned = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+        Save();
+        Refresh();
     }
 
-    static Result Audit(string path)
+    Result Audit(string path)
     {
         var r = new Result { path = path };
         var root = PrefabUtility.LoadPrefabContents(path); // isolated copy, never saved
@@ -291,7 +444,7 @@ public class FxPerformanceAuditor : EditorWindow
                     if (!e.draws || alive == 0) continue;
                     draws += e.ps.trails.enabled ? 2 : 1;
                     tris += alive * e.trisEach;
-                    if (e.transparent) AddQuads(e, n, root.transform.position, quads);
+                    if (e.transparent) AddQuads(e, n, root.transform.position, ScreenHeight, quads);
                 }
                 r.particles = Mathf.Max(r.particles, particles);
                 r.draws = Mathf.Max(r.draws, draws);
@@ -300,16 +453,16 @@ public class FxPerformanceAuditor : EditorWindow
             }
 
             MeasureLayers(r, frames);
-            if (ScreenHeight > 0f) MeasureFill(r, frames);
+            MeasureFill(r, frames, ScreenHeight, ScreenHeight * data.aspect);
             foreach (var e in r.emitters)
-                if (e.particles == 0) Issue(e.issues, "Emitted nothing", "Started by script, movement or a sub-emitter? If not, delete it.");
+                if (e.particles == 0) AddIssue(e.issues, "Emitted nothing", "Started by script, movement or a sub-emitter? If not, delete it.");
             r.emitters.Sort((a, b) => b.layers.CompareTo(a.layers));
         }
         finally { PrefabUtility.UnloadPrefabContents(root); }
         return r;
     }
 
-    static void Issue(List<GUIContent> list, string label, string fix) => list.Add(new GUIContent(label, fix));
+    static void AddIssue(List<Issue> list, string label, string fix) => list.Add(new Issue { label = label, fix = fix });
 
     // ------------------------------------------------------------ Checks
 
@@ -328,7 +481,7 @@ public class FxPerformanceAuditor : EditorWindow
             transparent = !mat || mat.renderQueue >= 2450,
             trisEach = 2
         };
-        void Check(bool on, string label, string fix) { if (on) Issue(e.issues, label, fix); }
+        void Check(bool on, string label, string fix) { if (on) AddIssue(e.issues, label, fix); }
 
         var main = ps.main;
         Check(!ps.proceduralSimulationSupported, "No off-screen culling: " + CullBlocker(ps), "Turn it off if the effect doesn't need it.");
@@ -384,12 +537,12 @@ public class FxPerformanceAuditor : EditorWindow
         r.textureMB = textures.Sum(t => UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(t)) / (1024f * 1024f);
         foreach (var t in textures)
             if (Mathf.Max(t.width, t.height) > LargeTextureSize)
-                Issue(r.issues, $"{t.name} is {t.width}x{t.height}", "Lower Max Size in the import settings.");
+                AddIssue(r.issues, $"{t.name} is {t.width}x{t.height}", "Lower Max Size in the import settings.");
     }
 
     // ---------------------------------------------------------- Overdraw
 
-    static void AddQuads(Emitter e, int index, Vector3 center, List<Quad> quads)
+    static void AddQuads(Emitter e, int index, Vector3 center, float screenHeight, List<Quad> quads)
     {
         var ps = e.ps;
         var main = ps.main;
@@ -416,6 +569,12 @@ public class FxPerformanceAuditor : EditorWindow
                 else h = length;
             }
             if (w <= 0f || h <= 0f) continue;
+            if (!isMesh) // Max Particle Size in the Renderer module
+            {
+                float shrink = Mathf.Min(1f, e.renderer.maxParticleSize * screenHeight / Mathf.Max(w, h));
+                w *= shrink;
+                h *= shrink;
+            }
             quads.Add(new Quad { emitter = index, rect = new Rect(position.x - center.x - w / 2f, position.y - center.y - h / 2f, w, h) });
         }
     }
@@ -455,11 +614,9 @@ public class FxPerformanceAuditor : EditorWindow
     }
 
     // Transparent pixels drawn, where 1 = one full screen. Assumes the effect is at screen center.
-    static void MeasureFill(Result r, List<List<Quad>> frames)
+    static void MeasureFill(Result r, List<List<Quad>> frames, float screenHeight, float screenWidth)
     {
-        float halfH = ScreenHeight / 2f, halfW = halfH * ScreenAspect;
-        r.fill = 0f;
-        foreach (var e in r.emitters) e.fill = 0f;
+        float halfH = screenHeight / 2f, halfW = screenWidth / 2f;
         foreach (var frame in frames)
         {
             var fill = new float[r.emitters.Count];

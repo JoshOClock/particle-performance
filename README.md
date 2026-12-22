@@ -17,8 +17,13 @@ Or copy `Editor/FxPerformanceAuditor.cs` into any `Editor` folder. It's one file
 ## Use
 
 1. Open **Window > Analysis > FX Performance Auditor**.
-2. Pick a folder and click **Scan**, or right-click prefabs or folders and choose **Audit FX Performance**.
-3. Hover a number or problem for the fix. Expand an effect to see its emitters, and click one to open it.
+2. Set **Camera Z**, **FOV** and **Aspect** to match the game, or click **Copy Main Camera** with a gameplay scene open.
+3. Pick a folder and click **Scan**, or right-click prefabs or folders and choose **Audit FX Performance**.
+4. Hover a number or problem for the fix. Expand an effect to see its emitters. Double-click a row to open it.
+
+Search matches effect, emitter and problem names. Drag column headers to move or resize them, and click one to sort.
+
+The last scan is saved to `Library/FxPerformanceAudit.json` and reloads when the window opens.
 
 **OK** is within budget, **CHECK** is over, and **FIX** is more than double.
 
@@ -35,9 +40,7 @@ Or copy `Editor/FxPerformanceAuditor.cs` into any `Editor` folder. It's one file
 
 ## Settings
 
-Budgets are at the top of the script. Tune them against effects you have profiled on a device.
-
-Fill is blank until `ScreenHeight` is set there. To get the value, open a gameplay scene, select an object where effects play, and click **Measure**.
+Budgets and default camera values are at the top of the script. Tune the budgets against effects you have profiled on a device.
 
 ## Limits
 
