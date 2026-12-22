@@ -4,6 +4,7 @@
   "displayName": "FX Performance Auditor",
   "description": "Scans particle prefabs and scores overdraw, CPU, draw calls and texture memory against budgets.",
   "unity": "6000.0",
+  "license": "MIT",
   "author": { "name": "Josh Brown", "url": "https://github.com/JoshOClock" },
   "dependencies": { "com.unity.modules.particlesystem": "1.0.0" }
 }

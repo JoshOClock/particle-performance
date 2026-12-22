@@ -44,3 +44,7 @@ The default budgets are starting points. Tune them against effects you have prof
 - Rate over distance and script-driven emission are not simulated.
 - Draws ignores batching, so it is a worst case.
 - Texture memory is the editor's estimate and can differ from the device.
+
+## License
+
+MIT. See [LICENSE.md](LICENSE.md).
