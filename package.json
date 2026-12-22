@@ -1,6 +1,6 @@
 {
   "name": "com.joshoclock.particle-performance",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "displayName": "FX Performance Auditor",
   "description": "Scans particle prefabs and scores overdraw, CPU, draw calls and texture memory against budgets.",
   "unity": "6000.0",
