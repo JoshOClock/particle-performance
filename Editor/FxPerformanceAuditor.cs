@@ -19,10 +19,10 @@ public class FxPerformanceAuditor : EditorWindow
     static readonly Metric[] Metrics =
     {
         //         name         budget  format  effect value           emitter value      fix, then what the column means
-        new Metric("Layers",    6f,     "0.0",  r => r.layers,         e => e.layers,     "Merge or remove emitters covering the same area. Lower rate or lifetime.",
-            "Overdraw at the worst spot: how many transparent layers this effect stacks on one pixel. High = merge or remove emitters."),
-        new Metric("Fill",      0.5f,   "0.00", r => r.fill,           e => e.fill,       "Lower Start Size or particle count. Crop empty texture space.",
-            "Total overdraw: every transparent pixel drawn in a frame. 1 = one full screen. The best guide to GPU cost."),
+        new Metric("Peak stack", 6f,    "0.0",  r => r.peakStack,      e => e.peakStack,  "Merge or remove emitters covering the same area. Lower rate or lifetime.",
+            "Most transparent layers stacked on any one spot. Ignores how big that spot is, so use Overdraw for total GPU cost."),
+        new Metric("Overdraw",  0.5f,   "0.00", r => r.overdraw,       e => e.overdraw,   "Lower Start Size or particle count. Crop empty texture space.",
+            "Total transparent pixels drawn in the worst frame, in full screens. 0.5 = half a screen. Already counts every stacked layer, so don't multiply it by Peak stack. Shader cost is not included."),
         new Metric("Particles", 150f,   "0",    r => r.particles,      e => e.particles,  "Lower rate, burst count or lifetime.",
             "Most particles alive at once. Mainly CPU cost."),
         new Metric("Emitters",  8f,     "0",    r => r.emitters.Count, null,              "Merge similar emitters.",
@@ -45,6 +45,7 @@ public class FxPerformanceAuditor : EditorWindow
     // --------------------------------------
 
     const string SavePath = "Library/FxPerformanceAudit.json";
+    const int SaveVersion = 1; // raise when measurements change, so old numbers are not shown as current
     const int Grid = 64;
     const float Step = 0.1f;
     static readonly Color Red = new Color(1f, 0.45f, 0.4f), Orange = new Color(1f, 0.8f, 0.4f), Green = new Color(0.55f, 0.9f, 0.55f);
@@ -72,6 +73,7 @@ public class FxPerformanceAuditor : EditorWindow
     [Serializable]
     class SaveData
     {
+        public int version;
         public string folder = "", scanned = "";
         public float cameraZ = DefaultCameraZ, fov = DefaultFov, aspect = DefaultAspect;
         public List<Result> results = new List<Result>();
@@ -81,7 +83,7 @@ public class FxPerformanceAuditor : EditorWindow
     class Result
     {
         public string path;
-        public float layers, fill, textureMB;
+        public float peakStack, overdraw, textureMB; // overdraw is in full screens
         public int particles, noCull, draws, tris;
         public List<Emitter> emitters = new List<Emitter>();
         public List<Issue> issues = new List<Issue>();
@@ -94,7 +96,7 @@ public class FxPerformanceAuditor : EditorWindow
     {
         public string name, path;
         public int particles;
-        public float layers, fill;
+        public float peakStack, overdraw;
         public List<Issue> issues = new List<Issue>();
 
         // Only used during the scan.
@@ -145,6 +147,11 @@ public class FxPerformanceAuditor : EditorWindow
         try
         {
             if (File.Exists(SavePath)) data = JsonUtility.FromJson<SaveData>(File.ReadAllText(SavePath)) ?? new SaveData();
+            if (data.version != SaveVersion) // keep the folder and camera, drop the outdated results
+            {
+                data.scanned = "";
+                data.results.Clear();
+            }
         }
         catch (Exception ex)
         {
@@ -152,7 +159,11 @@ public class FxPerformanceAuditor : EditorWindow
         }
     }
 
-    void Save() => File.WriteAllText(SavePath, JsonUtility.ToJson(data, true));
+    void Save()
+    {
+        data.version = SaveVersion;
+        File.WriteAllText(SavePath, JsonUtility.ToJson(data, true));
+    }
 
     // ------------------------------------------------------------ Window
 
@@ -251,7 +262,7 @@ public class FxPerformanceAuditor : EditorWindow
     {
         table = new MultiColumnTreeView
         {
-            viewDataKey = "fx-performance-table-2", // remembers column order and widths
+            viewDataKey = "fx-performance-table-3", // remembers column order and widths
             fixedItemHeight = 20,
             showAlternatingRowBackgrounds = AlternatingRowBackground.ContentOnly,
             sortingMode = ColumnSortingMode.Custom
@@ -282,6 +293,7 @@ public class FxPerformanceAuditor : EditorWindow
                 float value = row.emitter == null ? m.value(row.result) : m.emitterValue(row.emitter);
                 cell.text = value.ToString(m.format);
                 cell.tooltip = $"Budget {m.budget} per effect. {m.fix}";
+                if (row.emitter != null) cell.tooltip += "\nThis emitter's own peak. Emitters peak at different times, so rows can add up to more than the effect.";
                 Tint(cell, value / m.budget, StyleKeyword.Null);
             });
         AddColumn("Problems", 350, "Settings that cost performance. Hover a row for the fixes.", (cell, row) =>
@@ -474,11 +486,11 @@ public class FxPerformanceAuditor : EditorWindow
                 frames.Add(quads);
             }
 
-            MeasureLayers(r, frames);
-            MeasureFill(r, frames, ScreenHeight, ScreenHeight * data.aspect);
+            MeasurePeakStack(r, frames);
+            MeasureOverdraw(r, frames, ScreenHeight, ScreenHeight * data.aspect);
             foreach (var e in r.emitters)
                 if (e.particles == 0) AddIssue(e.issues, "Emitted nothing", "Started by script, movement or a sub-emitter? If not, delete it.");
-            r.emitters.Sort((a, b) => b.layers.CompareTo(a.layers));
+            r.emitters.Sort((a, b) => b.overdraw.CompareTo(a.overdraw));
         }
         finally { PrefabUtility.UnloadPrefabContents(root); }
         return r;
@@ -575,13 +587,23 @@ public class FxPerformanceAuditor : EditorWindow
         bool isStretched = e.renderer.renderMode == ParticleSystemRenderMode.Stretch;
         bool isWorld = main.simulationSpace == ParticleSystemSimulationSpace.World;
 
+        // Only Local alignment follows the transform. Velocity alignment is not handled.
+        var meshRotation = e.renderer.alignment == ParticleSystemRenderSpace.Local ? t.rotation : Quaternion.identity;
+
         int count = ps.GetParticles(e.buffer);
         for (int i = 0; i < count; i++)
         {
             var p = e.buffer[i];
             Vector3 position = isWorld ? p.position : t.position + t.rotation * Vector3.Scale(scale, p.position);
             Vector3 size = Vector3.Scale(p.GetCurrentSize3D(ps), scale);
-            if (isMesh) size = Vector3.Scale(size, e.renderer.mesh.bounds.size); // rough
+            if (isMesh)
+            {
+                // Screen-facing box around the rotated mesh. The camera looks along Z.
+                var bounds = e.renderer.mesh.bounds;
+                var rotation = meshRotation * Quaternion.Euler(p.rotation3D);
+                position += rotation * Vector3.Scale(size, bounds.center);
+                size = RotatedSize(rotation, Vector3.Scale(size, bounds.size));
+            }
             float w = Mathf.Abs(size.x), h = Mathf.Abs(size.y);
             if (isStretched)
             {
@@ -601,8 +623,18 @@ public class FxPerformanceAuditor : EditorWindow
         }
     }
 
+    // Size of the axis-aligned box that fits a rotated box.
+    static Vector3 RotatedSize(Quaternion rotation, Vector3 size)
+    {
+        Vector3 x = rotation * new Vector3(size.x, 0f, 0f), y = rotation * new Vector3(0f, size.y, 0f), z = rotation * new Vector3(0f, 0f, size.z);
+        return new Vector3(
+            Mathf.Abs(x.x) + Mathf.Abs(y.x) + Mathf.Abs(z.x),
+            Mathf.Abs(x.y) + Mathf.Abs(y.y) + Mathf.Abs(z.y),
+            Mathf.Abs(x.z) + Mathf.Abs(y.z) + Mathf.Abs(z.z));
+    }
+
     // Deepest stack of quads, on a grid fitted to the effect.
-    static void MeasureLayers(Result r, List<List<Quad>> frames)
+    static void MeasurePeakStack(Result r, List<List<Quad>> frames)
     {
         var all = frames.SelectMany(f => f).ToList();
         if (all.Count == 0) return;
@@ -619,9 +651,9 @@ public class FxPerformanceAuditor : EditorWindow
                 Array.Clear(own, 0, own.Length);
                 foreach (var q in group) Splat(q.rect, minX, minY, cell, own);
                 for (int i = 0; i < own.Length; i++) total[i] += own[i];
-                r.emitters[group.Key].layers = Mathf.Max(r.emitters[group.Key].layers, own.Max());
+                r.emitters[group.Key].peakStack = Mathf.Max(r.emitters[group.Key].peakStack, own.Max());
             }
-            r.layers = Mathf.Max(r.layers, total.Max());
+            r.peakStack = Mathf.Max(r.peakStack, total.Max());
         }
     }
 
@@ -636,20 +668,20 @@ public class FxPerformanceAuditor : EditorWindow
     }
 
     // Transparent pixels drawn, where 1 = one full screen. Assumes the effect is at screen center.
-    static void MeasureFill(Result r, List<List<Quad>> frames, float screenHeight, float screenWidth)
+    static void MeasureOverdraw(Result r, List<List<Quad>> frames, float screenHeight, float screenWidth)
     {
         float halfH = screenHeight / 2f, halfW = screenWidth / 2f;
         foreach (var frame in frames)
         {
-            var fill = new float[r.emitters.Count];
+            var overdraw = new float[r.emitters.Count];
             foreach (var q in frame)
             {
                 float w = Mathf.Min(q.rect.xMax, halfW) - Mathf.Max(q.rect.xMin, -halfW);
                 float h = Mathf.Min(q.rect.yMax, halfH) - Mathf.Max(q.rect.yMin, -halfH);
-                if (w > 0f && h > 0f) fill[q.emitter] += w * h / (4f * halfW * halfH);
+                if (w > 0f && h > 0f) overdraw[q.emitter] += w * h / (4f * halfW * halfH);
             }
-            for (int i = 0; i < fill.Length; i++) r.emitters[i].fill = Mathf.Max(r.emitters[i].fill, fill[i]);
-            r.fill = Mathf.Max(r.fill, fill.Sum());
+            for (int i = 0; i < overdraw.Length; i++) r.emitters[i].overdraw = Mathf.Max(r.emitters[i].overdraw, overdraw[i]);
+            r.overdraw = Mathf.Max(r.overdraw, overdraw.Sum());
         }
     }
 }

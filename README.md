@@ -29,8 +29,8 @@ The icon on the left of each row is ✔ within budget, ⚠ over budget, or ✖ m
 
 | Column | Meaning |
 | --- | --- |
-| Layers | Deepest stack of transparent layers |
-| Fill | Transparent pixels drawn, where 1 is a full screen |
+| Peak stack | Most transparent layers on any one spot, however small |
+| Overdraw | Total transparent pixels drawn in the worst frame, in full screens. Already includes stacking |
 | Particles | Most alive at once |
 | Emitters | Active particle systems |
 | No cull | Systems Unity can't pause off screen |
@@ -44,7 +44,7 @@ Budgets and default camera values are at the top of the script. Tune the budgets
 
 ## Limits
 
-- Trails, sprites and ordinary meshes are not in the overdraw numbers. Mesh particles are a rough estimate.
+- Trails, sprites and ordinary meshes are not in the overdraw numbers. Mesh particles count as the full rectangle around the rotated mesh, so curved or hollow meshes read high.
 - Emission from scripts or movement is not simulated.
 - Shader cost is only a texture count, and shader checks rely on URP names.
 
